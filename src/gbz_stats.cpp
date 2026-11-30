@@ -56,6 +56,7 @@ main(int argc, char** argv)
       total_length += gbz.graph.get_length(handle);
     });
     std::cout << "Sequence\t" << total_length << std::endl;
+    std::cout << "Stored sequence\t" << (gbz.graph.sequences.data_array_length / 2) << std::endl;
   }
 
   if(config.gbwt)

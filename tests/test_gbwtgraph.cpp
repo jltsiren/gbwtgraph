@@ -22,6 +22,7 @@ namespace
 /*
   Test most GBWTGraph operations. SegmentHandleGraph / node-to-segment translation
   is GFA-specific functionality that is currently tested in test_gfa.cpp.
+  Sequence deduplication and linearization are also tested there.
 */
 
 class GraphOperations : public ::testing::Test

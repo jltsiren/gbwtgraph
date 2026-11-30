@@ -62,6 +62,10 @@ main(int argc, char** argv)
       gbwt::printHeader("--approx-jobs", std::cerr) << config.parameters.approximate_num_jobs << std::endl;
       gbwt::printHeader("--parallel-jobs", std::cerr) << config.parameters.parallel_jobs << std::endl;
       gbwt::printHeader("--max-node", std::cerr) << config.parameters.max_node_length << std::endl;
+      if(!(config.parameters.fasta_file.empty()))
+      {
+        gbwt::printHeader("--fasta-file", std::cerr) << config.parameters.fasta_file << std::endl;
+      }
       gbwt::printHeader("--path-regex", std::cerr) << config.parameters.path_name_formats.front().regex << std::endl;
       gbwt::printHeader("--path-fields", std::cerr) << config.parameters.path_name_formats.front().fields << std::endl;
       gbwt::printHeader("--path-sense", std::cerr) << (int)config.parameters.path_name_formats.front().sense << std::endl;
@@ -177,6 +181,8 @@ printUsage(int exit_code)
   std::cerr << "GFA parsing parameters:" << std::endl;
   std::cerr << "  -m, --max-node N        break > N bp segments into multiple nodes (default " << MAX_NODE_LENGTH << ")" << std::endl;
   std::cerr << "                          (minimizer index requires nodes of length <= 1024 bp)" << std::endl;
+  std::cerr << "      --fasta-file FILE   FASTA file containing sequences for deduplicated nodes" << std::endl;
+  std::cerr << "                          (disables --max-node)" << std::endl;
   std::cerr << "  -r, --path-regex STR    parse path names using regex STR (default " << GFAParsingParameters::DEFAULT_REGEX << ")" << std::endl;
   std::cerr << "  -f, --path-fields STR   map the submatches to fields STR (default " << GFAParsingParameters::DEFAULT_FIELDS << ")" << std::endl;
   std::cerr << "                          (the first submatch is the entire path name)" << std::endl;
@@ -206,7 +212,8 @@ Config::Config(int argc, char** argv)
   constexpr int OPT_PAN_SN = 1101;
   constexpr int OPT_REF_ONLY = 1102;
   constexpr int OPT_NO_TRANSLATION = 1103;
-  constexpr int OPT_PATH_SENSE = 1200;
+  constexpr int OPT_FASTA_FILE = 1200;
+  constexpr int OPT_PATH_SENSE = 1201;
 
   // Data for `getopt_long()`.
   int c = 0, option_index = 0;
@@ -231,6 +238,7 @@ Config::Config(int argc, char** argv)
     { "ref-only", no_argument, 0, OPT_REF_ONLY },
     { "no-translation", no_argument, 0, OPT_NO_TRANSLATION },
     { "max-node", required_argument, 0, 'm' },
+    { "fasta-file", required_argument, 0, OPT_FASTA_FILE },
     { "path-regex", required_argument, 0, 'r' },
     { "path-fields", required_argument, 0, 'f' },
     { "path-sense", required_argument, 0, OPT_PATH_SENSE },
@@ -350,6 +358,9 @@ Config::Config(int argc, char** argv)
         std::cerr << "gfa2gbwt: Invalid maximum node length: " << optarg << std::endl;
         std::exit(EXIT_FAILURE);
       }
+      break;
+    case OPT_FASTA_FILE:
+      this->parameters.fasta_file = optarg;
       break;
     case 'r':
       this->parameters.path_name_formats.front().regex = optarg;

@@ -30,6 +30,10 @@ struct GFAParsingParameters
   // Chop segments longer than this into multiple nodes. Use 0 to disable chopping.
   size_t max_node_length = MAX_NODE_LENGTH;
 
+  // File name of the external FASTA file containing deduplicated sequences.
+  // Disables segment chopping if set.
+  std::string fasta_file;
+
   // To avoid creating too many jobs, combine small consecutive components into jobs
   // of at most `num_nodes / approximate_num_jobs` nodes. Value 0 is interpreted as 1.
   constexpr static size_t APPROXIMATE_NUM_JOBS = 32;
@@ -151,13 +155,18 @@ struct GFAExtractionParameters
   If there are segments longer than the maximum length specified in the parameters,
   such segments will be broken into nodes of that length. If segment identifiers are
   not positive integers, they will be translated into such identifiers. In both
-  cases, the sequence source will contain a translation from segment names to
-  ranges of node identifiers.
+  cases, the graph will contain a translation from segment names to ranges of node
+  identifiers.
+
+  If some segments have their sequences stored in an external FASTA file, segment
+  chopping and translation will be disabled. Non-integer segment names then become
+  errors. This is because we assume that the nodes were already chopped during
+  sequence deduplication, and we do not wish to complicate the logic unnecessarily.
 
   If there is a stable graph name (pggname) and/or subgraph/translation relationships
   stored in the GFA headers, the information will be stored in NaiveGraph tags.
 
-  TODO: Compute parent graph name (by extending EmptyGraph) if the name is not
+  TODO: Compute parent graph name (by extending NaiveGraph) if the name is not
   present in the headers.
 */
 std::pair<std::unique_ptr<gbwt::GBWT>, std::unique_ptr<NaiveGraph>>

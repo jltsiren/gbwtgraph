@@ -414,6 +414,26 @@ extract_kmer_path(const GBWTGraph& graph, const std::vector<handle_t>& path, siz
 
 //------------------------------------------------------------------------------
 
+// A simple representation of sequences with string names.
+struct FastaSequences
+{
+  std::vector<std::string> names;
+  std::vector<std::vector<char>> sequences;
+  std::unordered_map<std::string, size_t> name_to_index;
+
+  // Loads sequences from a FASTA file, clearing any existing sequences.
+  // Exceptions:
+  //   * `sdsl::simple_sds::CannotOpenFile` if the file cannot be opened.
+  //   * `sdsl::simple_sds::InvalidData` if the file cannot be parsed.
+  void load_from_file(const std::string& filename);
+
+  // Adds a sequence to the collection.
+  // Throws `sdsl::simple_sds::InvalidData` if the name is empty or already exists.
+  void add_sequence(const std::string& name, std::vector<char>&& sequence);
+};
+
+//------------------------------------------------------------------------------
+
 } // namespace gbwtgraph
 
 #endif // GBWTGRAPH_INTERNAL_H
