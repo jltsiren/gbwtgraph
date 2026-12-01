@@ -170,7 +170,7 @@ private:
   {
     std::vector<gbwt::node_type> predecessors, successors;
     size_t string_index; // 0 for `concatenated_sequences`, `i + 1` for `superstrings[i]`.
-    size_t sequence_offset; // Offset into `concatenated_sequences`.
+    size_t sequence_offset; // Start offset in the selected string.
     size_t sequence_length;
   };
 
