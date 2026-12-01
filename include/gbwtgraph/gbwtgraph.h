@@ -19,9 +19,6 @@ namespace gbwtgraph
 
 //------------------------------------------------------------------------------
 
-// FIXME: option to linearize representation and to check if it is already linear
-// FIXME: that needs tests
-
 /*
   A HandleGraph implementation that uses GBWT for graph topology and extracts
   sequences from another HandleGraph.
@@ -535,6 +532,15 @@ public:
 
   // Returns the size of the serialized structure in elements.
   size_t simple_sds_size() const;
+
+  // Returns `true` if the node sequences are stored in a linearized
+  // representation: as an array of strings without deduplication.
+  bool linear_sequences() const { return this->sequences.linear(); }
+
+  // Converts the node sequences into a linearized representation. This
+  // invalidates all views to the sequences. Does nothing if the sequences
+  // are already linearized.
+  void linearize_sequences() { this->sequences.linearize(); }
 
   // Convert gbwt::node_type to handle_t.
   static handle_t node_to_handle(gbwt::node_type node) { return handlegraph::as_handle(node); }

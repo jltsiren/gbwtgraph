@@ -35,8 +35,9 @@ using gbwtgraph::pos_t;
 constexpr std::uint64_t FLAG_GBZ_TAGS = 0x01;
 constexpr std::uint64_t FLAG_METADATA = 0x02;
 constexpr std::uint64_t FLAG_TRANSLATION = 0x04;
+constexpr std::uint64_t FLAG_SEQUENCE_REPRESENTATION = 0x08;
 constexpr std::uint64_t NO_FLAGS = 0x00;
-constexpr std::uint64_t DEFAULT_FLAGS = (FLAG_GBZ_TAGS | FLAG_METADATA | FLAG_TRANSLATION);
+constexpr std::uint64_t DEFAULT_FLAGS = (FLAG_GBZ_TAGS | FLAG_METADATA | FLAG_TRANSLATION | FLAG_SEQUENCE_REPRESENTATION);
 
 // Do not call directly in tests.
 void compare_tags(const gbwt::Tags& tags, const gbwt::Tags& truth, const std::string& test_case)
@@ -132,8 +133,11 @@ void compare_graphs(const gbwtgraph::GBWTGraph& graph, const gbwtgraph::GBWTGrap
 
   bool same_sequences = graph.sequences.equivalent(truth.sequences);
   ASSERT_TRUE(same_sequences) << "Wrong sequences in GBWTGraph" << test_case;
-  bool same_representation = graph.sequences.identical(truth.sequences);
-  ASSERT_TRUE(same_representation) << "Wrong sequence representation in GBWTGraph" << test_case;
+  if((flags & FLAG_SEQUENCE_REPRESENTATION) != 0)
+  {
+    bool same_representation = graph.sequences.identical(truth.sequences);
+    ASSERT_TRUE(same_representation) << "Wrong sequence representation in GBWTGraph" << test_case;
+  }
 
   bool same_real_nodes = (graph.real_nodes == truth.real_nodes);
   ASSERT_TRUE(same_real_nodes) << "Wrong real nodes in GBWTGraph" << test_case;

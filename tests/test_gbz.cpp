@@ -12,6 +12,7 @@ namespace
 
 // Subgraph constructor is tested in test_gfa.cpp.
 // Chunking and merging GBZs is tested in test_algorithms.cpp.
+// Serialization of graphs with deduplicated sequences is tested in test_gfa.cpp.
 
 //------------------------------------------------------------------------------
 
