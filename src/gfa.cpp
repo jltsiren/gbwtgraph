@@ -68,6 +68,7 @@ struct GFAFile
 
   // GFA information.
   bool translate_segment_ids;
+  size_t needs_external_sequence;
   size_t max_segment_length, max_path_length;
 
   // Bit masks for field separators.
@@ -101,6 +102,9 @@ struct GFAFile
     std::string_view view() const { return std::string_view(this->begin, this->end - this->begin); }
     char front() const { return *(this->begin); }
     char back() const { return *(this->end - 1); }
+
+    // Currently for sequences in segment lines.
+    bool is_missing_value() const { return (this->size() == 1 && this->front() == '*'); }
 
     // For segment orientations in links.
     bool valid_orientation() const { return (this->size() == 1 && (this->back() == '-' || this->back() == '+')); }
@@ -271,6 +275,21 @@ public:
   void for_each_segment(const std::function<void(const std::string& name, std::string_view sequence)>& segment) const;
 
   /*
+    Iterate over the S-lines, calling segment() for all segments. Provides
+    the sequence if it is stored in the GFA file and external sequence
+    information if not. Throws an exception if external sequence information
+    cannot be parsed.
+  */
+  void for_each_segment
+  (
+    const std::function<void
+    (
+      const std::string& name, std::string_view sequence,
+      const std::string& external_sequence, size_t offset, size_t length
+    )>& segment
+  ) const;
+
+  /*
     Iterate over the Q-lines, calling rule() for all grammar rules,
     expansion_symbol() for all symbols in the expansions, and finish_rule()
     after parsing each rule.
@@ -334,7 +353,7 @@ public:
 
 GFAFile::GFAFile(const std::string& filename, bool show_progress) :
   fd(-1), file_size(0), ptr(nullptr),
-  translate_segment_ids(false),
+  translate_segment_ids(false), needs_external_sequence(0),
   max_segment_length(0), max_path_length(0)
 {
   if(show_progress)
@@ -422,7 +441,8 @@ GFAFile::GFAFile(const std::string& filename, bool show_progress) :
   {
     double seconds = gbwt::readTimer() - start;
     std::cerr << "Found "
-      << this->segments() << " segments, "
+      << this->segments() << " segments ("
+      << this->needs_external_sequence << " with external sequence), "
       << this->links() << " links, "
       << this->paths() << " paths, "
       << this->walks() << " walks, and "
@@ -501,6 +521,7 @@ GFAFile::add_s_line(const char* iter, size_t line_num)
   // Sequence field.
   field = this->next_field(field);
   this->check_field(field, "sequence", false);
+  if(field.is_missing_value()) { this->needs_external_sequence++; }
   this->max_segment_length = std::max(this->max_segment_length, field.size());
 
   return this->next_line(field.end);
@@ -710,6 +731,63 @@ GFAFile::for_each_segment(const std::function<void(const std::string& name, std:
     field = this->next_field(field);
     std::string_view sequence = field.view();
     segment(name, sequence);
+  }
+}
+
+void
+GFAFile::for_each_segment
+(
+  const std::function<void
+  (
+    const std::string& name, std::string_view sequence,
+    const std::string& external_sequence, size_t offset, size_t length
+  )>& segment
+) const {
+  for(const char* iter : this->s_lines)
+  {
+    // Skip the record type field.
+    field_type field = this->first_field(iter);
+
+    // Segment name field.
+    field = this->next_field(field);
+    std::string name = field.str();
+
+    // Sequence field.
+    field = this->next_field(field);
+    std::string_view sequence = field.view();
+
+    // If the sequence is missing, parse external sequence information from tags.
+    std::string external_sequence;
+    size_t offset = std::numeric_limits<size_t>::max();
+    size_t length = std::numeric_limits<size_t>::max();
+    if(field.is_missing_value())
+    {
+      sequence = std::string_view();
+      while(field.has_next)
+      {
+        // All remaining fields should be tags, but we ignore malformed fields.
+        field = this->next_field(field);
+        if(!(field.valid_tag())) { continue; }
+        if(field.tag_name() == "sn" && field.tag_type() == 'Z') { external_sequence = field.tag_value(); }
+        else if(field.tag_name() == "so" && field.tag_type() == 'i')
+        {
+          auto parse = parse_unsigned<size_t>(field.tag_value_view());
+          if(parse.second) { offset = parse.first; }
+        }
+        else if(field.tag_name() == "LN" && field.tag_type() == 'i')
+        {
+          auto parse = parse_unsigned<size_t>(field.tag_value_view());
+          if(parse.second) { length = parse.first; }
+        }
+      }
+      if(external_sequence.empty() || offset == std::numeric_limits<size_t>::max() || length == std::numeric_limits<size_t>::max())
+      {
+        std::string msg = "Missing external sequence information for segment " + name + " on line " + std::to_string(field.line_num);
+        throw std::runtime_error(msg);
+      }
+    }
+
+    segment(name, sequence, external_sequence, offset, length);
   }
 }
 
@@ -1008,6 +1086,7 @@ struct ConstructionJob
 //------------------------------------------------------------------------------
 
 // NaiveGraph construction may throw std::runtime_error on error.
+// FastaSequences may also throw Simple-SDS exceptions, which are subclasses of std::runtime_error.
 std::unique_ptr<NaiveGraph>
 parse_segments(const GFAFile& gfa_file, const GFAParsingParameters& parameters)
 {
@@ -1017,10 +1096,38 @@ parse_segments(const GFAFile& gfa_file, const GFAParsingParameters& parameters)
     std::cerr << "Parsing segments" << std::endl;
   }
 
-  // Determine if we need translation.
+  // Determine if we need external sequences or translation.
   bool translate = false;
   size_t max_node_length = (parameters.max_node_length == 0 ? std::numeric_limits<size_t>::max() : parameters.max_node_length);
-  if(gfa_file.max_segment_length > max_node_length)
+  FastaSequences external_sequences;
+  std::unique_ptr<NaiveGraph> result(new NaiveGraph());
+  if(gfa_file.needs_external_sequence > 0)
+  {
+    if(gfa_file.translate_segment_ids)
+    {
+      throw std::runtime_error("Cannot use external sequences with non-integer segment ids");
+    }
+    if(parameters.fasta_file.empty())
+    {
+      throw std::runtime_error("GFA segments have external sequences, but no FASTA file was provided");
+    }
+    if(parameters.show_progress)
+    {
+      std::cerr << "Loading external sequences from " << parameters.fasta_file << std::endl;
+    }
+    external_sequences.load_from_file(parameters.fasta_file);
+    size_t total_length = 0;
+    for(auto& superstring : external_sequences.sequences)
+    {
+      total_length += superstring.size();
+      result->add_superstring(std::move(superstring));
+    }
+    if(parameters.show_progress)
+    {
+      std::cerr << "Loaded " << external_sequences.sequences.size() << " sequences of total length " << total_length << std::endl;
+    }
+  }
+  else if(gfa_file.max_segment_length > max_node_length)
   {
     translate = true;
     if(parameters.show_progress)
@@ -1037,19 +1144,50 @@ parse_segments(const GFAFile& gfa_file, const GFAParsingParameters& parameters)
     }
   }
 
-  std::unique_ptr<NaiveGraph> result(new NaiveGraph());
-  gfa_file.for_each_segment([&](const std::string& name, std::string_view sequence)
+  // Create the nodes, possibly using external sequences or translating the segments.
+  if(gfa_file.needs_external_sequence > 0)
   {
-    if(translate)
+    gfa_file.for_each_segment
+    (
+      [&]
+      (
+        const std::string& name, std::string_view sequence,
+        const std::string& external_sequence, size_t offset, size_t length
+      )
+      {
+        nid_t node_id = stoul_unsafe(name);
+        if(sequence.empty())
+        {
+          auto iter = external_sequences.name_to_index.find(external_sequence);
+          if(iter == external_sequences.name_to_index.end())
+          {
+            std::string msg = "External sequence " + external_sequence + " not found for segment " + name;
+            throw std::runtime_error(msg);
+          }
+          result->create_dedup_node(node_id, iter->second, offset, length);
+        }
+        else
+        {
+          result->create_node(node_id, sequence);
+        }
+      }
+    );
+  }
+  else
+  {
+    gfa_file.for_each_segment([&](const std::string& name, std::string_view sequence)
     {
-      result->translate_segment(name, sequence, max_node_length);
-    }
-    else
-    {
-      nid_t id = stoul_unsafe(name);
-      result->create_node(id, sequence);
-    }
-  });
+      if(translate)
+      {
+        result->translate_segment(name, sequence, max_node_length);
+      }
+      else
+      {
+        nid_t id = stoul_unsafe(name);
+        result->create_node(id, sequence);
+      }
+    });
+  }
 
   if(parameters.show_progress)
   {

@@ -37,19 +37,19 @@ namespace gbwtgraph
 
   Graph file format versions:
 
-    4  Simple-SDS serialization compresses sequences with Zstandard.
-       Compatible with versions 1 to 3.
+    5  Sequences are stored as a deduplicated string array.
 
-    3  The compressed version uses Simple-SDS serialization. Non-compressed
-       (SDSL) file format is compatible with versions 1 and 2.
+    4  Simple-SDS serialization compresses sequences with Zstandard.
+
+    3  The compressed version uses Simple-SDS serialization.
 
     2  Translation between GFA segment names and (intervals of) node ids.
-       Optional compressed serialization format. Compatible with version 1.
+       Optional compressed serialization format.
 
     1  The initial version.
 */
 
-class GBWTGraph : public PathHandleGraph, public SerializableHandleGraph, public NamedNodeBackTranslation
+class GBWTGraph : public PathHandleGraph, public NamedNodeBackTranslation
 {
 public:
   GBWTGraph(); // Call (deserialize() and set_gbwt()) or simple_sds_load() before using the graph.
@@ -97,9 +97,12 @@ public:
 
     // Symbolic names for versions that may be relevant when examining files,
     // even when the version is current or obsolete.
-    constexpr static std::uint32_t ZSTD_VERSION = 4;
+    constexpr static std::uint32_t DEDUP_VERSION = 5;
 
     // Flag masks for old compatible versions.
+    constexpr static std::uint32_t ZSTD_VERSION = 4;
+    constexpr static std::uint64_t ZSTD_FLAG_MASK = 0x0003;
+
     constexpr static std::uint32_t SIMPLE_SDS_VERSION = 3;
     constexpr static std::uint64_t SIMPLE_SDS_FLAG_MASK = 0x0003;
 
@@ -130,9 +133,9 @@ public:
 
   const gbwt::GBWT* index;
 
-  Header            header;
-  gbwt::StringArray sequences;
-  sdsl::bit_vector  real_nodes;
+  Header           header;
+  DedupStringArray sequences;
+  sdsl::bit_vector real_nodes;
 
   // Segment to node translation. Node `v` maps to segment `node_to_segment.predecessor(v)->first`.
   gbwt::StringArray segments;
@@ -407,15 +410,14 @@ private:
 //------------------------------------------------------------------------------
 
   /*
-    SerializableHandleGraph interface. Serialization / deserialization throws
-    `std::runtime_error` on failure.
+    Remnants of the former SerializableHandleGraph interface. Serialization and
+    deserialization throw `std::runtime_error` on failure.
   */
 
 public:
 
   // Set the GBWT index used for graph topology and cache named path information.
-  // Call deserialize() before using the graph.
-  // MUST be called before using the graph if the graph is deserialize()-ed.
+  // Works even if the graph itself has not been initialized.
   void set_gbwt(const gbwt::GBWT& gbwt_index);
 
   // Set the address of the GBWT index. This assumes that the new index is identical
@@ -425,17 +427,6 @@ public:
 
   /// Return a magic number to identify serialized GBWTGraphs.
   virtual uint32_t get_magic_number() const;
-
-protected:
-
-  // Underlying implementation for "serialize" method.
-  // Serialize the sequences to the ostream in SDSL format.
-  virtual void serialize_members(std::ostream& out) const;
-
-  // Underlying implementation to "deserialize" method.
-  // Load the sequences from the istream.
-  // User must call set_gbwt() before using the graph.
-  virtual void deserialize_members(std::istream& in);
 
 //------------------------------------------------------------------------------
 
@@ -541,6 +532,15 @@ public:
 
   // Returns the size of the serialized structure in elements.
   size_t simple_sds_size() const;
+
+  // Returns `true` if the node sequences are stored in a linearized
+  // representation: as an array of strings without deduplication.
+  bool linear_sequences() const { return this->sequences.linear(); }
+
+  // Converts the node sequences into a linearized representation. This
+  // invalidates all views to the sequences. Does nothing if the sequences
+  // are already linearized.
+  void linearize_sequences() { this->sequences.linearize(); }
 
   // Convert gbwt::node_type to handle_t.
   static handle_t node_to_handle(gbwt::node_type node) { return handlegraph::as_handle(node); }

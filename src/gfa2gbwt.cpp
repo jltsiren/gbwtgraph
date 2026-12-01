@@ -30,8 +30,6 @@ struct Config
 
   bool translation = false;
   bool show_progress = false;
-  bool simple_sds_graph = false;
-  bool bitvectors = false;
 };
 
 const std::string tool_name = "GFA to GBWTGraph";
@@ -45,7 +43,6 @@ void write_gbz(const GBZ& gbz, const Config& config);
 void write_graph(const GBZ& gbz, const Config& config);
 
 void extract_translation(const GBZ& gbz, const Config& config);
-void extract_bitvectors(const GBZ& gbz, const Config& config);
 
 //------------------------------------------------------------------------------
 
@@ -65,6 +62,10 @@ main(int argc, char** argv)
       gbwt::printHeader("--approx-jobs", std::cerr) << config.parameters.approximate_num_jobs << std::endl;
       gbwt::printHeader("--parallel-jobs", std::cerr) << config.parameters.parallel_jobs << std::endl;
       gbwt::printHeader("--max-node", std::cerr) << config.parameters.max_node_length << std::endl;
+      if(!(config.parameters.fasta_file.empty()))
+      {
+        gbwt::printHeader("--fasta-file", std::cerr) << config.parameters.fasta_file << std::endl;
+      }
       gbwt::printHeader("--path-regex", std::cerr) << config.parameters.path_name_formats.front().regex << std::endl;
       gbwt::printHeader("--path-fields", std::cerr) << config.parameters.path_name_formats.front().fields << std::endl;
       gbwt::printHeader("--path-sense", std::cerr) << (int)config.parameters.path_name_formats.front().sense << std::endl;
@@ -121,10 +122,6 @@ main(int argc, char** argv)
     {
       extract_translation(gbz, config);
     }
-    if(config.bitvectors)
-    {
-      extract_bitvectors(gbz, config);
-    }
   }
   catch(const std::exception& e)
   {
@@ -176,8 +173,6 @@ printUsage(int exit_code)
   std::cerr << std::endl;
   std::cerr << "Output options:" << std::endl;
   std::cerr << "  -R, --cache-records N   cache > N-byte GBWT records for " << GFA_EXTENSION << " output (default " << GFAExtractionParameters::LARGE_RECORD_BYTES << ")" << std::endl;
-  std::cerr << "  -s, --simple-sds-graph  serialize " << GBWTGraph::EXTENSION << " in simple-sds format instead of libhandlegraph format" << std::endl;
-  std::cerr << "                          (this tool cannot read simple-sds graphs)" << std::endl;
   std::cerr << "      --paths STR         extract paths as STR (default, pan-sn, ref-only)" << std::endl;
   std::cerr << "      --pan-sn            extract paths as P-lines with PanSN names" << std::endl;
   std::cerr << "      --ref-only          extract generic paths as P-lines and reference paths as W-lines" << std::endl;
@@ -186,6 +181,8 @@ printUsage(int exit_code)
   std::cerr << "GFA parsing parameters:" << std::endl;
   std::cerr << "  -m, --max-node N        break > N bp segments into multiple nodes (default " << MAX_NODE_LENGTH << ")" << std::endl;
   std::cerr << "                          (minimizer index requires nodes of length <= 1024 bp)" << std::endl;
+  std::cerr << "      --fasta-file FILE   FASTA file containing sequences for deduplicated nodes" << std::endl;
+  std::cerr << "                          (disables --max-node)" << std::endl;
   std::cerr << "  -r, --path-regex STR    parse path names using regex STR (default " << GFAParsingParameters::DEFAULT_REGEX << ")" << std::endl;
   std::cerr << "  -f, --path-fields STR   map the submatches to fields STR (default " << GFAParsingParameters::DEFAULT_FIELDS << ")" << std::endl;
   std::cerr << "                          (the first submatch is the entire path name)" << std::endl;
@@ -215,7 +212,8 @@ Config::Config(int argc, char** argv)
   constexpr int OPT_PAN_SN = 1101;
   constexpr int OPT_REF_ONLY = 1102;
   constexpr int OPT_NO_TRANSLATION = 1103;
-  constexpr int OPT_PATH_SENSE = 1200;
+  constexpr int OPT_FASTA_FILE = 1200;
+  constexpr int OPT_PATH_SENSE = 1201;
 
   // Data for `getopt_long()`.
   int c = 0, option_index = 0;
@@ -230,18 +228,17 @@ Config::Config(int argc, char** argv)
     { "rewrite-gbz", no_argument, 0, OPT_REWRITE_GBZ },
     { "gbz-version", required_argument, 0, OPT_GBZ_VERSION },
     { "load-gbz", no_argument, 0, 'l' }, // Hidden.
-    { "bitvectors", no_argument, 0, 'B' }, // Hidden.
     { "progress", no_argument, 0, 'p' },
     { "translation", no_argument, 0, 't' },
     { "approx-jobs", required_argument, 0, 'j' },
     { "parallel-jobs", required_argument, 0, 'P' },
     { "cache-records", required_argument, 0, 'R' },
-    { "simple-sds-graph", no_argument, 0, 's' },
     { "paths", required_argument, 0, OPT_PATHS },
     { "pan-sn", no_argument, 0, OPT_PAN_SN },
     { "ref-only", no_argument, 0, OPT_REF_ONLY },
     { "no-translation", no_argument, 0, OPT_NO_TRANSLATION },
     { "max-node", required_argument, 0, 'm' },
+    { "fasta-file", required_argument, 0, OPT_FASTA_FILE },
     { "path-regex", required_argument, 0, 'r' },
     { "path-fields", required_argument, 0, 'f' },
     { "path-sense", required_argument, 0, OPT_PATH_SENSE },
@@ -249,7 +246,7 @@ Config::Config(int argc, char** argv)
   };
 
   // Process options.
-  while((c = getopt_long(argc, argv, "cdbeCDlBptj:P:R:sm:r:f:", long_options, &option_index)) != -1)
+  while((c = getopt_long(argc, argv, "cdbeCDlptj:P:R:m:r:f:", long_options, &option_index)) != -1)
   {
     switch(c)
     {
@@ -294,9 +291,6 @@ Config::Config(int argc, char** argv)
       this->input = input_gbz;
       this->output = output_none;
       break;
-    case 'B':
-      this->bitvectors = true;
-      break;
 
     case 'p':
       this->show_progress = true;
@@ -333,9 +327,6 @@ Config::Config(int argc, char** argv)
         std::exit(EXIT_FAILURE);
       }
       break;
-    case 's':
-      this->simple_sds_graph = true;
-      break;
     case OPT_PATHS:
       try { this->output_parameters.mode = GFAExtractionParameters::get_mode(optarg); }
       catch(const std::exception& e)
@@ -367,6 +358,9 @@ Config::Config(int argc, char** argv)
         std::cerr << "gfa2gbwt: Invalid maximum node length: " << optarg << std::endl;
         std::exit(EXIT_FAILURE);
       }
+      break;
+    case OPT_FASTA_FILE:
+      this->parameters.fasta_file = optarg;
       break;
     case 'r':
       this->parameters.path_name_formats.front().regex = optarg;
@@ -499,7 +493,7 @@ write_graph(const GBZ& gbz, const Config& config)
   {
     std::cerr << "Writing GBWT and GBWTGraph to " << gbwt_name << " and " << graph_name << std::endl;
   }
-  gbz.serialize_to_files(gbwt_name, graph_name, config.simple_sds_graph);
+  gbz.serialize_to_files(gbwt_name, graph_name);
 }
 
 //------------------------------------------------------------------------------
@@ -550,22 +544,6 @@ convert(const sdsl::int_vector<0>& source, size_t n)
     result[source[i] / 2] = 1;
   }
   return result;
-}
-
-void
-extract_bitvectors(const GBZ& gbz, const Config& config)
-{
-  std::string bv_gbwt = config.basename + ".bv_gbwt";
-  std::string bv_seq = config.basename + ".bv_seq";
-
-  if(config.show_progress)
-  {
-    std::cerr << "Writing bitvectors to " << bv_gbwt << " and " << bv_seq << std::endl;
-  }
-  sdsl::bit_vector bv = convert(gbz.index.bwt.index);
-  sdsl::simple_sds::serialize_to(bv, bv_gbwt);
-  bv = convert(gbz.graph.sequences.index, gbz.graph.sequences.length() + 1);
-  sdsl::simple_sds::serialize_to(bv, bv_seq);
 }
 
 //------------------------------------------------------------------------------

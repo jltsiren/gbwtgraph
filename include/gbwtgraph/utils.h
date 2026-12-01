@@ -5,7 +5,6 @@
 
 #include <handlegraph/handle_graph.hpp>
 #include <handlegraph/path_handle_graph.hpp>
-#include <handlegraph/serializable_handle_graph.hpp>
 #include <handlegraph/named_node_back_translation.hpp>
 #include <handlegraph/util.hpp>
 
@@ -13,6 +12,7 @@
 
 #include <openssl/evp.h>
 
+#include <functional>
 #include <iostream>
 #include <map>
 #include <regex>
@@ -55,13 +55,40 @@ using oriented_node_range_t = handlegraph::oriented_node_range_t;
 using HandleGraph = handlegraph::HandleGraph;
 using PathHandleGraph = handlegraph::PathHandleGraph;
 using PathMetadata = handlegraph::PathMetadata;
-using SerializableHandleGraph = handlegraph::SerializableHandleGraph;
 using NamedNodeBackTranslation = handlegraph::NamedNodeBackTranslation;
 
 //------------------------------------------------------------------------------
 
 // Split a view into subviews using the given separator character.
 std::vector<std::string_view> split_view(std::string_view str_view, char separator);
+
+// We use `std::vector<char>` for superstrings to indicate the user that these
+// are not meaningful strings that should be printed etc. But we still need
+// to get string views and substrings from them.
+
+inline std::string_view
+as_view(const std::vector<char>& superstring)
+{
+  return std::string_view(superstring.data(), superstring.size());
+}
+
+inline std::string_view
+get_subview(const std::vector<char>& superstring, size_t offset, size_t length)
+{
+  if(offset > superstring.size()) { offset = superstring.size(); }
+  if(length > superstring.size() - offset) { length = superstring.size() - offset; }
+  return std::string_view(superstring.data() + offset, length);
+}
+
+inline std::string
+get_substring(const std::vector<char>& superstring, size_t offset, size_t length)
+{
+  if(offset > superstring.size()) { offset = superstring.size(); }
+  if(length > superstring.size() - offset) { length = superstring.size() - offset; }
+  return std::string(superstring.data() + offset, length);
+}
+
+//------------------------------------------------------------------------------
 
 // This is the equivalent of `std::string_view` for paths
 // represented as `gbwt::vector_type`.
@@ -161,8 +188,8 @@ struct Version
   constexpr static size_t MINOR_VERSION     = 5;
   constexpr static size_t PATCH_VERSION     = 0;
 
-  constexpr static size_t GBZ_VERSION       = 3;
-  constexpr static size_t GRAPH_VERSION     = 4;
+  constexpr static size_t GBZ_VERSION       = 4;
+  constexpr static size_t GRAPH_VERSION     = 5;
   constexpr static size_t MINIMIZER_VERSION = 11;
 
   const static std::string SOURCE_KEY; // source
@@ -554,6 +581,7 @@ public:
 char complement(char base);
 std::string reverse_complement(std::string_view seq);
 void reverse_complement_in_place(std::string& seq);
+void append_reverse_complement(std::string_view source, std::vector<char>& target);
 
 /*
   An edge is in canonical orientation, if:
@@ -674,6 +702,199 @@ private:
   // `source["value"] = i`. The strings are ordered by the values. The
   // mapped values are assumed to be distinct and from `0` to `source.size() - 1`.
   static std::vector<std::string> map_to_vector(const std::map<std::string, size_t>& source);
+};
+
+//------------------------------------------------------------------------------
+
+/*
+  A version of `gbwt::StringArray` that stores a superstring of the original
+  strings instead of their naive concatenation.
+
+  While the representation itself supports arbitrary superstrings, we maintain
+  some invariants:
+
+  1. The array may contain either independent strings or an alternating
+     sequence of strings and their reverse complements.
+
+  2. There is a linearized prefix that contains a concatenation of a subset of
+     the original strings, ordered by their indexes in the array. If reverse
+     complements are included, each original string in the prefix will be
+     followed by its reverse complement.
+
+  3. The remaining strings are stored as substrings of a superstring following
+     the linearized prefix. If reverse complements are included, the
+     superstring is followed by its reverse complement, and reverse complements
+     of the remaining strings are stored as its substrings.
+
+  4. Empty strings are always stored in the linearized prefix. Hence a string
+     is in the linearized prefix if and only if it ends within the prefix.
+
+  Invariant 2 improves memory locality when the array is used for storing node
+  sequences in `GBWTGraph`. Invariants 2 and 3 enable a serialization format
+  that only stores the forward strings. The serialized strings are further
+  compressed using Zstandard.
+*/
+class DedupStringArray
+{
+public:
+  // Creates an empty array without reverse complements.
+  DedupStringArray();
+
+  // Creates an empty array with the given reverse complement setting.
+  explicit DedupStringArray(bool reverse_complements);
+
+  // Converts the source to a linearized deduplicated string array.
+  // If `reverse_complements` is set, assumes without checking that the source
+  // contains an alternating sequence of original strings and their reverse
+  // complements.
+  DedupStringArray(const gbwt::StringArray& source, bool reverse_complements);
+
+  // Converts the source to a linearized deduplicated string array.
+  // Resets the source to a default constructed state.
+  // If `reverse_complements` is set, assumes without checking that the source
+  // contains an alternating sequence of original strings and their reverse
+  // complements.
+  DedupStringArray(gbwt::StringArray&& source, bool reverse_complements);
+
+  // Source of a string that should be included in the deduplicated array.
+  struct StringSource
+  {
+    // A direct view of the sequence.
+    std::string_view view;
+
+    // Index of the superstring containing this sequence.
+    // If `index >= superstrings.size()` or the sequence is empty, the sequence
+    // will be stored in the linearized prefix.
+    size_t index;
+
+    // Returns an empty source, assuming the given superstrings.
+    static StringSource empty(const std::vector<std::vector<char>>& superstrings)
+    {
+      return StringSource { std::string_view(), superstrings.size() };
+    }
+
+    // Returns `true` if the sequence should be stored in the linearized prefix.
+    bool linearized(const std::vector<std::vector<char>>& superstrings) const
+    {
+      return (this->index >= superstrings.size() || this->view.empty());
+    }
+
+    // Returns `true` if the sequence is stored in the linearized prefix or if
+    // the view lies entirely within the superstring it refers to.
+    bool valid(const std::vector<std::vector<char>>& superstrings) const;
+
+    // Returns the start offset of the sequence in the superstring containing it.
+    size_t offset(const std::vector<std::vector<char>>& superstrings) const
+    {
+      if(this->linearized(superstrings)) { return 0; }
+      return static_cast<size_t>(this->view.data() - superstrings[this->index].data());
+    }
+
+    // Returns the length of the sequence.
+    size_t length() const { return this->view.size(); }
+  };
+
+  /*
+    Builds a deduplicated string array from `n` original strings.
+
+    If `reverse_complements` is set, the array will store `2 * n` strings.
+    String `2 * i` will be original string `i` and string `2 * i + 1` its
+    reverse complement.
+
+    Function `sequence` should return the source of each original string.
+    Each string can be provided either independently or as a substring of one
+    of the provided superstrings. The function is called twice for each string
+    and it must return the same source each time.
+
+    Throws `std::invalid_argument` if a string provided as a substring of a
+    superstring does not lie entirely within that superstring.
+  */
+  DedupStringArray
+  (
+    size_t n, bool reverse_complements,
+    const std::vector<std::vector<char>>& superstrings,
+    const std::function<StringSource(size_t)>& sequence
+  );
+
+  DedupStringArray(const DedupStringArray& source) = default;
+  DedupStringArray(DedupStringArray&& source) noexcept = default;
+  DedupStringArray& operator=(const DedupStringArray& source) = default;
+  DedupStringArray& operator=(DedupStringArray&& source) noexcept = default;
+
+  void swap(DedupStringArray& another) noexcept;
+
+  gbwt::StringArray to_string_array() const;
+
+  // Returns `true` if the string array has been linearized: all strings are
+  // in the linearized prefix and the data array contains nothing else.
+  bool linear() const { return (this->linearized_length == this->data_array_length); }
+
+  // Linearizes the string array.
+  void linearize();
+
+  // Simple-SDS serialization.
+  void simple_sds_serialize(std::ostream& out) const;
+  void simple_sds_load(std::istream& in);
+  size_t simple_sds_size() const;
+
+  // Returns `true` if the arrays contain the same strings in the same order.
+  bool equivalent(const DedupStringArray& another) const;
+
+  // Returns `true` if the arrays contain an identical representation of the same strings.
+  bool identical(const DedupStringArray& another) const;
+
+  size_t size() const { return this->lengths.size(); }
+  bool empty() const { return (this->size() == 0); }
+  size_t length() const { return this->total_length; }
+  size_t length(size_t index) const { return this->lengths[index]; }
+  bool contains_reverse_complements() const { return this->reverse_complements; }
+
+  std::string str(size_t index) const
+  {
+    return std::string(this->view(index));
+  }
+
+  std::string_view view(size_t index) const
+  {
+    return get_subview(this->data, this->offsets[index], this->lengths[index]);
+  }
+
+  // Returns `true` if the string at the given index is stored in the linearized prefix.
+  bool linearized(size_t index) const
+  {
+    return (this->offsets[index] + this->lengths[index] <= this->linearized_length);
+  }
+
+  // Total length of all strings in the array.
+  size_t total_length;
+
+  // Length of the linearized prefix of the data array.
+  // Also the total length of the strings in it.
+  size_t linearized_length;
+
+  // Length of the data array.
+  size_t data_array_length;
+
+  // The array contains an alternating sequence of original strings and their reverse complements.
+  bool reverse_complements;
+
+  // Contains a `data.size()` sentinel at the end for `StringArray` compatibility.
+  sdsl::int_vector<0> offsets;
+
+  sdsl::int_vector<0> lengths;
+  std::vector<char> data;
+
+private:
+  // Helpers for (de)serializing the index for an array with reverse complements.
+  void serialize_original_offsets(std::ostream& out) const;
+  void serialize_original_lengths(std::ostream& out) const;
+  void load_original_lengths(std::istream& in);
+  void build_offsets(const sdsl::int_vector<0>& original_offsets);
+
+  // These throw `sdsl::simple_sds::InvalidData` if the checks fail.
+  void validate_header() const;
+  void validate_index() const;
+  void validate_data() const;
 };
 
 //------------------------------------------------------------------------------

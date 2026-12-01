@@ -1010,6 +1010,17 @@ reverse_complement_in_place(std::string& seq)
   }
 }
 
+void
+append_reverse_complement(std::string_view source, std::vector<char>& target)
+{
+  for(size_t i = source.size(); i > 0; i--)
+  {
+    target.push_back(complement_table[static_cast<unsigned char>(source[i - 1])]);
+  }
+}
+
+//------------------------------------------------------------------------------
+
 bool edge_is_canonical(gbwt::node_type from, gbwt::node_type to)
 {
   nid_t from_id = gbwt::Node::id(from), to_id = gbwt::Node::id(to);
@@ -1421,6 +1432,578 @@ MetadataBuilder::map_to_vector(const std::map<std::string, size_t>& source)
   std::vector<std::string> result(source.size());
   for(auto& name : source) { result[name.second] = name.first; }
   return result;
+}
+
+//------------------------------------------------------------------------------
+
+// Assuming a linearized deduplicated string array, build `lengths` from `offsets`.
+void
+build_lengths_linearized(DedupStringArray& array)
+{
+  size_t prev = 0;
+  size_t max_length = 0;
+  for(size_t i = 1; i < array.offsets.size(); i++)
+  {
+    size_t curr = array.offsets[i];
+    max_length = std::max(max_length, curr - prev);
+    prev = curr;
+  }
+
+  array.lengths = sdsl::int_vector<0>(array.offsets.size() - 1, 0, sdsl::bits::length(max_length));
+  for(size_t i = 0; i < array.offsets.size() - 1; i++)
+  {
+    array.lengths[i] = array.offsets[i + 1] - array.offsets[i];
+  }
+}
+
+// Given a substring in the original concatenated superstrings, return the
+// start offset of its reverse complement in the data array of a
+// deduplicated string array with reverse complements.
+size_t
+reverse_complement_offset
+(
+  size_t linearized_prefix_length, size_t original_superstring_length,
+  size_t offset_in_superstring, size_t length
+)
+{
+  offset_in_superstring = original_superstring_length - offset_in_superstring - length;
+  return linearized_prefix_length + original_superstring_length + offset_in_superstring;
+}
+
+bool
+DedupStringArray::StringSource::valid(const std::vector<std::vector<char>>& superstrings) const
+{
+  if(this->linearized(superstrings)) { return true; }
+  // `std::less` provides a total order even for unrelated pointers.
+  std::less<const char*> less;
+  const std::vector<char>& superstring = superstrings[this->index];
+  const char* start = superstring.data();
+  const char* limit = start + superstring.size();
+  return (!less(this->view.data(), start) && !less(limit, this->view.data() + this->view.size()));
+}
+
+DedupStringArray::DedupStringArray() :
+  DedupStringArray(false)
+{
+}
+
+DedupStringArray::DedupStringArray(bool reverse_complements) :
+  total_length(0), linearized_length(0), data_array_length(0),
+  reverse_complements(reverse_complements),
+  offsets(1, 0, 1), lengths(0, 0, 1)
+{
+}
+
+DedupStringArray::DedupStringArray(const gbwt::StringArray& source, bool reverse_complements) :
+  total_length(source.length()), linearized_length(source.length()), data_array_length(source.length()),
+  reverse_complements(reverse_complements),
+  offsets(source.index), data(source.strings)
+{
+  build_lengths_linearized(*this);
+}
+
+DedupStringArray::DedupStringArray(gbwt::StringArray&& source, bool reverse_complements) :
+  total_length(source.length()), linearized_length(source.length()), data_array_length(source.length()),
+  reverse_complements(reverse_complements),
+  offsets(std::move(source.index)), data(std::move(source.strings))
+{
+  build_lengths_linearized(*this);
+  source = gbwt::StringArray();
+}
+
+DedupStringArray::DedupStringArray
+(
+  size_t n, bool reverse_complements,
+  const std::vector<std::vector<char>>& superstrings,
+  const std::function<StringSource(size_t)>& sequence
+) :
+  total_length(0), linearized_length(0), data_array_length(0), reverse_complements(reverse_complements)
+{
+  // First pass: validate the sources and determine lengths and bit widths.
+  size_t max_length = 0;
+  for(size_t i = 0; i < n; i++)
+  {
+    StringSource src = sequence(i);
+    if(!src.valid(superstrings))
+    {
+      throw std::invalid_argument
+      (
+        "DedupStringArray: String " + std::to_string(i) +
+        " does not lie within superstring " + std::to_string(src.index)
+      );
+    }
+    this->total_length += src.length();
+    if(src.linearized(superstrings))
+    {
+      this->linearized_length += src.length();
+      this->data_array_length += src.length();
+    }
+    max_length = std::max(max_length, src.length());
+  }
+  size_t original_superstring_length = 0; // Total length of the forward orientations of concatenated superstrings.
+  std::vector<size_t> superstring_start(superstrings.size(), 0);
+  for(size_t i = 0; i < superstrings.size(); i++)
+  {
+    superstring_start[i] = original_superstring_length;
+    original_superstring_length += superstrings[i].size();
+    this->data_array_length += superstrings[i].size();
+  }
+  size_t num_strings = n;
+  if(this->reverse_complements)
+  {
+    this->total_length *= 2;
+    this->linearized_length *= 2;
+    this->data_array_length *= 2;
+    num_strings *= 2;
+  }
+
+  // Second pass: build the structures.
+  this->data.reserve(this->data_array_length);
+  this->offsets = sdsl::int_vector<0>(num_strings + 1, 0, sdsl::bits::length(this->data_array_length));
+  this->lengths = sdsl::int_vector<0>(num_strings, 0, sdsl::bits::length(max_length));
+  size_t string_index = 0;
+  for(size_t i = 0; i < n; i++)
+  {
+    StringSource src = sequence(i);
+    if(src.linearized(superstrings))
+    {
+      this->offsets[string_index] = this->data.size();
+      this->data.insert(this->data.end(), src.view.begin(), src.view.end());
+      this->lengths[string_index] = src.length();
+      string_index++;
+      if(this->reverse_complements)
+      {
+        this->offsets[string_index] = this->data.size();
+        append_reverse_complement(src.view, this->data);
+        this->lengths[string_index] = src.length();
+        string_index++;
+      }
+    }
+    else
+    {
+      // We will append the superstrings to data later.
+      size_t offset_in_superstring = superstring_start[src.index] + src.offset(superstrings);
+      this->offsets[string_index] = this->linearized_length + offset_in_superstring;
+      this->lengths[string_index] = src.length();
+      string_index++;
+      if(this->reverse_complements)
+      {
+        this->offsets[string_index] = reverse_complement_offset
+        (
+          this->linearized_length, original_superstring_length,
+          offset_in_superstring, src.length()
+        );
+        this->lengths[string_index] = src.length();
+        string_index++;
+      }
+    }
+  }
+  this->offsets[this->size()] = this->data_array_length;
+
+  // Finally append the superstrings.
+  for(size_t i = 0; i < superstrings.size(); i++)
+  {
+    this->data.insert(this->data.end(), superstrings[i].begin(), superstrings[i].end());
+  }
+  if(this->reverse_complements)
+  {
+    for(size_t i = superstrings.size(); i > 0; i--)
+    {
+      append_reverse_complement(as_view(superstrings[i - 1]), this->data);
+    }
+  }
+}
+
+void
+DedupStringArray::swap(DedupStringArray& another) noexcept
+{
+  if(this != &another)
+  {
+    std::swap(this->total_length, another.total_length);
+    std::swap(this->linearized_length, another.linearized_length);
+    std::swap(this->data_array_length, another.data_array_length);
+    std::swap(this->reverse_complements, another.reverse_complements);
+    this->offsets.swap(another.offsets);
+    this->lengths.swap(another.lengths);
+    this->data.swap(another.data);
+  }
+}
+
+gbwt::StringArray
+DedupStringArray::to_string_array() const
+{
+  if(this->linear())
+  {
+    gbwt::StringArray result;
+    result.index = this->offsets;
+    result.strings = this->data;
+    return result;
+  }
+
+  return gbwt::StringArray(this->size(), [this](size_t i) { return this->view(i); });
+}
+
+void
+DedupStringArray::linearize()
+{
+  if(this->linear()) { return; }
+
+  std::vector<char> new_data; new_data.reserve(this->total_length);
+  sdsl::int_vector<0> new_offsets(this->size() + 1, 0, sdsl::bits::length(this->total_length));
+  for(size_t i = 0; i < this->size(); i++)
+  {
+    std::string_view view = this->view(i);
+    new_offsets[i + 1] = new_offsets[i] + view.size();
+    new_data.insert(new_data.end(), view.begin(), view.end());
+  }
+
+  this->linearized_length = this->total_length;
+  this->data_array_length = this->total_length;
+  this->offsets = std::move(new_offsets);
+  // Lengths remain the same.
+  this->data.swap(new_data);
+}
+
+void
+DedupStringArray::simple_sds_serialize(std::ostream& out) const
+{
+  // Header.
+  sdsl::simple_sds::serialize_value(this->total_length, out);
+  sdsl::simple_sds::serialize_value(this->linearized_length, out);
+  sdsl::simple_sds::serialize_value(this->data_array_length, out);
+  size_t flags = this->reverse_complements;
+  sdsl::simple_sds::serialize_value(flags, out);
+
+  // Index.
+  if(this->reverse_complements)
+  {
+    // We store the index of an array with just the original strings.
+    this->serialize_original_offsets(out);
+    this->serialize_original_lengths(out);
+  }
+  else
+  {
+    // We can serialize the index directly.
+    this->offsets.simple_sds_serialize(out);
+    this->lengths.simple_sds_serialize(out);
+  }
+
+  // Compress the data with default compression level.
+  gbwt::ZstdCompressor compressor;
+  if(this->reverse_complements)
+  {
+    // First we compress the linearized prefix.
+    for(size_t i = 0; i < this->size(); i += 2)
+    {
+      if(this->linearized(i))
+      {
+        compressor.compress(this->view(i));
+      }
+    }
+    // And then the original superstrings.
+    std::string_view superstrings = get_subview(this->data, this->linearized_length, (this->data.size() - this->linearized_length) / 2);
+    compressor.compressDirect(superstrings);
+  }
+  else
+  {
+    // We can compress the data directly.
+    compressor.compressDirect(as_view(this->data));
+  }
+  compressor.finish();
+  sdsl::simple_sds::serialize_vector(compressor.outputData(), out);
+}
+
+void
+DedupStringArray::simple_sds_load(std::istream& in)
+{
+  // Header.
+  this->total_length = sdsl::simple_sds::load_value<size_t>(in);
+  this->linearized_length = sdsl::simple_sds::load_value<size_t>(in);
+  this->data_array_length = sdsl::simple_sds::load_value<size_t>(in);
+  size_t flags = sdsl::simple_sds::load_value<size_t>(in);
+  this->reverse_complements = (flags & 1);
+  this->validate_header();
+
+  // Index.
+  if(this->reverse_complements)
+  {
+    // If a string starts at `linearized_length`, it could be an empty string
+    // at the end of the linearized prefix or a non-empty string in the superstring.
+    // We need lengths to distinguish between these two cases.
+    sdsl::int_vector<0> original_offsets;
+    original_offsets.simple_sds_load(in);
+    this->load_original_lengths(in);
+    this->build_offsets(original_offsets);
+  }
+  else
+  {
+    this->offsets.simple_sds_load(in);
+    this->lengths.simple_sds_load(in);
+  }
+  this->validate_index();
+
+  // Data. Because we have a valid index, we can read from the data array and
+  // append reverse complements to it without reallocation.
+  std::vector<char> compressed_data = sdsl::simple_sds::load_vector<char>(in);
+  gbwt::ZstdDecompressor decompressor(std::move(compressed_data));
+  this->data = std::vector<char>(); this->data.reserve(this->data_array_length);
+  if(this->reverse_complements)
+  {
+    for(size_t i = 0; i < this->size(); i += 2)
+    {
+      if(this->linearized(i))
+      {
+        decompressor.decompress(this->length(i), this->data);
+        append_reverse_complement(this->view(i), this->data);
+      }
+    }
+    size_t original_superstring_length = (this->data_array_length - this->linearized_length) / 2;
+    decompressor.decompress(original_superstring_length, this->data);
+    std::string_view original_superstring = get_subview(this->data, this->linearized_length, original_superstring_length);
+    append_reverse_complement(original_superstring, this->data);
+  }
+  else
+  {
+    decompressor.decompress(this->data_array_length, this->data);
+  }
+  if(!decompressor.finished())
+  {
+    throw sdsl::simple_sds::InvalidData("DedupStringArray: Trailing bytes after decompression");
+  }
+  this->validate_data();
+}
+
+size_t
+DedupStringArray::simple_sds_size() const
+{
+  // Since we are about to remove `simple_sds_size` from the interface,
+  // we can do this in a naive and inefficient way.
+  std::stringstream ss;
+  this->simple_sds_serialize(ss);
+  return ss.tellp() / sizeof(std::uint64_t);
+}
+
+bool
+DedupStringArray::equivalent(const DedupStringArray& another) const
+{
+  if(this->size() != another.size()) { return false; }
+  for(size_t i = 0; i < this->size(); i++)
+  {
+    if(this->view(i) != another.view(i)) { return false; }
+  }
+  return true;
+}
+
+bool
+DedupStringArray::identical(const DedupStringArray& another) const
+{
+  if(this->total_length != another.total_length) { return false; }
+  if(this->linearized_length != another.linearized_length) { return false; }
+  if(this->data_array_length != another.data_array_length) { return false; }
+  if(this->reverse_complements != another.reverse_complements) { return false; }
+  if(this->offsets != another.offsets) { return false; }
+  if(this->lengths != another.lengths) { return false; }
+  if(this->data != another.data) { return false; }
+  return true;
+}
+
+void
+DedupStringArray::serialize_original_offsets(std::ostream& out) const
+{
+  sdsl::int_vector<0> original_offsets(this->size() / 2 + 1, 0, sdsl::bits::length(this->data.size() / 2));
+  size_t original_linearized_length = this->linearized_length / 2;
+  for(size_t i = 0; i < this->size() / 2; i++)
+  {
+    if(this->linearized(2 * i))
+    {
+      original_offsets[i] = this->offsets[2 * i] / 2;
+    }
+    else
+    {
+      original_offsets[i] = this->offsets[2 * i] - original_linearized_length;
+    }
+  }
+  original_offsets[this->size() / 2] = this->data.size() / 2;
+  original_offsets.simple_sds_serialize(out);
+}
+
+void
+DedupStringArray::serialize_original_lengths(std::ostream& out) const
+{
+  sdsl::int_vector<0> original_lengths(this->size() / 2, 0, this->lengths.width());
+  for(size_t i = 0; i < this->size() / 2; i++)
+  {
+    original_lengths[i] = this->lengths[2 * i];
+  }
+  original_lengths.simple_sds_serialize(out);
+}
+
+void
+DedupStringArray::load_original_lengths(std::istream& in)
+{
+  sdsl::int_vector<0> original_lengths;
+  original_lengths.simple_sds_load(in);
+  this->lengths = sdsl::int_vector<0>(2 * original_lengths.size(), 0, original_lengths.width());
+  for(size_t i = 0; i < original_lengths.size(); i++)
+  {
+    this->lengths[2 * i] = original_lengths[i];
+    this->lengths[2 * i + 1] = original_lengths[i];
+  }
+}
+
+void
+DedupStringArray::build_offsets(const sdsl::int_vector<0>& original_offsets)
+{
+  if(original_offsets.empty())
+  {
+    throw sdsl::simple_sds::InvalidData("DedupStringArray: Index is empty");
+  }
+  size_t n = original_offsets.size() - 1;
+  if(this->lengths.size() != 2 * n)
+  {
+    throw sdsl::simple_sds::InvalidData("DedupStringArray: Index size mismatch");
+  }
+
+  // We check the original offsets here, because invalid values could
+  // underflow when we compute the offsets for the full array.
+  size_t original_linearized_length = this->linearized_length / 2;
+  size_t original_superstring_length = (this->data_array_length - this->linearized_length) / 2;
+  size_t original_data_length = original_linearized_length + original_superstring_length;
+  if(original_offsets[n] != original_data_length)
+  {
+    throw sdsl::simple_sds::InvalidData("DedupStringArray: Incorrect sentinel in the index");
+  }
+  this->offsets = sdsl::int_vector<0>(2 * n + 1, 0, sdsl::bits::length(this->data_array_length));
+  for(size_t i = 0; i < n; i++)
+  {
+    size_t offset = original_offsets[i], length = this->lengths[2 * i];
+    if(offset > original_data_length || length > original_data_length - offset)
+    {
+      throw sdsl::simple_sds::InvalidData("DedupStringArray: A string points outside the data array");
+    }
+    if(offset + length <= original_linearized_length)
+    {
+      this->offsets[2 * i] = 2 * offset;
+      this->offsets[2 * i + 1] = this->offsets[2 * i] + length;
+    }
+    else if(offset < original_linearized_length)
+    {
+      throw sdsl::simple_sds::InvalidData("DedupStringArray: A string is partially in the linearized prefix");
+    }
+    else
+    {
+      size_t offset_in_superstring = offset - original_linearized_length;
+      this->offsets[2 * i] = this->linearized_length + offset_in_superstring;
+      this->offsets[2 * i + 1] = reverse_complement_offset
+      (
+        this->linearized_length, original_superstring_length,
+        offset_in_superstring, length
+      );
+    }
+  }
+  this->offsets[2 * n] = this->data_array_length;
+}
+
+void
+DedupStringArray::validate_header() const
+{
+  if(this->linearized_length > this->total_length)
+  {
+    throw sdsl::simple_sds::InvalidData("DedupStringArray: Linearized length exceeds total length");
+  }
+  if(this->linearized_length > this->data_array_length)
+  {
+    throw sdsl::simple_sds::InvalidData("DedupStringArray: Linearized length exceeds data array length");
+  }
+  if(this->reverse_complements)
+  {
+    bool all_even = (this->total_length % 2 == 0) && (this->linearized_length % 2 == 0) && (this->data_array_length % 2 == 0);
+    if(!all_even)
+    {
+      throw sdsl::simple_sds::InvalidData("DedupStringArray: Odd lengths in an array with reverse complements");
+    }
+  }
+}
+
+void
+DedupStringArray::validate_index() const
+{
+  if(this->offsets.empty())
+  {
+    throw sdsl::simple_sds::InvalidData("DedupStringArray: Index is empty");
+  }
+  if(this->lengths.size() + 1 != this->offsets.size())
+  {
+    throw sdsl::simple_sds::InvalidData("DedupStringArray: Index size mismatch");
+  }
+
+  // Check lengths. We do not have to check that reverse complement length
+  // matches original string length, as we added reverse complements in the
+  // constructor or during deserialization.
+  size_t remaining_length = this->total_length;
+  for(size_t i = 0; i < this->lengths.size(); i++)
+  {
+    if(this->lengths[i] > remaining_length)
+    {
+      throw sdsl::simple_sds::InvalidData("DedupStringArray: String lengths exceed recorded total length");
+    }
+    remaining_length -= this->lengths[i];
+  }
+  if(remaining_length != 0)
+  {
+    throw sdsl::simple_sds::InvalidData("DedupStringArray: String lengths do not sum up to total length");
+  }
+
+  // Check that each string is within the data array and either in the
+  // correct position in the linearized prefix or fully in the following
+  // suffix. The linearized strings must cover the entire prefix. We again do
+  // not have to check that reverse complements in the suffix are correctly
+  // positioned.
+  size_t next_linearized_offset = 0;
+  for(size_t i = 0; i < this->lengths.size(); i++)
+  {
+    size_t offset = this->offsets[i], length = this->lengths[i];
+    if(offset > this->data_array_length || length > this->data_array_length - offset)
+    {
+      throw sdsl::simple_sds::InvalidData("DedupStringArray: A string points outside the data array");
+    }
+    if(this->linearized(i))
+    {
+      if(offset != next_linearized_offset)
+      {
+        throw sdsl::simple_sds::InvalidData("DedupStringArray: A string is not in the expected position in the linearized prefix");
+      }
+      next_linearized_offset += length;
+    }
+    else if(offset < this->linearized_length)
+    {
+      throw sdsl::simple_sds::InvalidData("DedupStringArray: A string is partially in the linearized prefix");
+    }
+  }
+  if(next_linearized_offset != this->linearized_length)
+  {
+    throw sdsl::simple_sds::InvalidData("DedupStringArray: Linearized strings do not cover the linearized prefix");
+  }
+}
+
+void
+DedupStringArray::validate_data() const
+{
+  if(this->data.size() != this->data_array_length)
+  {
+    throw sdsl::simple_sds::InvalidData("DedupStringArray: Data array size does not match recorded data array length");
+  }
+  if(this->offsets.empty() || this->offsets[this->offsets.size() - 1] != this->data.size())
+  {
+    throw sdsl::simple_sds::InvalidData("DedupStringArray: Incorrect sentinel in the index");
+  }
+  for(size_t i = 0; i < this->lengths.size(); i++)
+  {
+    if(this->offsets[i] + this->lengths[i] > this->data.size())
+    {
+      throw sdsl::simple_sds::InvalidData("DedupStringArray: A string points outside the data array");
+    }
+  }
 }
 
 //------------------------------------------------------------------------------

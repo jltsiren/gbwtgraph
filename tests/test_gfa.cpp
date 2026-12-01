@@ -476,6 +476,108 @@ TEST_F(GFAConstructionReference, ReferencePaths)
 
 //------------------------------------------------------------------------------
 
+// `redundant.gfa` and `dedup.gfa` (with sequences in `dedup.fa`) describe the
+// same graph. The former stores all node sequences directly, which leads to a
+// linearized sequence representation. The latter stores some node sequences as
+// substrings of deduplicated superstrings, which leads to a non-linear
+// representation of the same sequences.
+class GFAConstructionDedup : public ::testing::Test
+{
+public:
+  const std::string REDUNDANT_GFA = "gfas/redundant.gfa";
+  const std::string DEDUP_GFA = "gfas/dedup.gfa";
+  const std::string DEDUP_FASTA = "gfas/dedup.fa";
+
+  std::unique_ptr<GBZ> build_gbz(const std::string& gfa_file, const std::string& fasta_file) const
+  {
+    GFAParsingParameters parameters;
+    parameters.fasta_file = fasta_file;
+    auto gfa_parse = gfa_to_gbwt(gfa_file, parameters);
+    return std::make_unique<GBZ>(gfa_parse.first, gfa_parse.second);
+  }
+
+  void check_tags(const GBZ& gbz, const GBZ& truth) const
+  {
+    bool same_tags = (gbz.tags == truth.tags);
+    ASSERT_TRUE(same_tags) << "Wrong GBZ tags";
+  }
+};
+
+TEST_F(GFAConstructionDedup, RedundantSequences)
+{
+  std::unique_ptr<GBZ> gbz = this->build_gbz(REDUNDANT_GFA, "");
+  ASSERT_TRUE(gbz->graph.linear_sequences()) << "Sequences from a GFA without external sequences are not linearized";
+  gbz->graph.sanity_checks();
+
+  // Linearizing an already linearized graph should not change anything.
+  std::unique_ptr<GBZ> copy = this->build_gbz(REDUNDANT_GFA, "");
+  copy->graph.linearize_sequences();
+  ASSERT_TRUE(copy->graph.linear_sequences()) << "Sequences are not linearized after linearization";
+  compare_gbzs(*copy, *gbz, DEFAULT_FLAGS, "linearized copy");
+}
+
+TEST_F(GFAConstructionDedup, DeduplicatedSequences)
+{
+  std::unique_ptr<GBZ> truth = this->build_gbz(REDUNDANT_GFA, "");
+  std::unique_ptr<GBZ> gbz = this->build_gbz(DEDUP_GFA, DEDUP_FASTA);
+  ASSERT_FALSE(gbz->graph.linear_sequences()) << "Sequences from a GFA with external sequences are linearized";
+  gbz->graph.sanity_checks();
+
+  // Same graph, but a different sequence representation.
+  std::uint64_t flags = DEFAULT_FLAGS & ~FLAG_SEQUENCE_REPRESENTATION;
+  compare_gbzs(*gbz, *truth, flags, "deduplicated copy");
+  ASSERT_FALSE(gbz->graph.sequences.identical(truth->graph.sequences)) << "Deduplicated sequences have a linearized representation";
+  ASSERT_LT(gbz->graph.sequences.data.size(), truth->graph.sequences.data.size()) << "Deduplicated sequences do not save space";
+}
+
+TEST_F(GFAConstructionDedup, LinearizedSequences)
+{
+  std::unique_ptr<GBZ> truth = this->build_gbz(REDUNDANT_GFA, "");
+  std::unique_ptr<GBZ> gbz = this->build_gbz(DEDUP_GFA, DEDUP_FASTA);
+  gbz->graph.linearize_sequences();
+  ASSERT_TRUE(gbz->graph.linear_sequences()) << "Sequences are not linearized after linearization";
+  gbz->graph.sanity_checks();
+
+  // After linearization, the representations should be identical.
+  compare_gbzs(*gbz, *truth, DEFAULT_FLAGS, "");
+}
+
+TEST_F(GFAConstructionDedup, MissingFasta)
+{
+  GFAParsingParameters parameters;
+  EXPECT_THROW(gfa_to_gbwt(DEDUP_GFA, parameters), std::runtime_error) << "No exception without a FASTA file";
+}
+
+TEST_F(GFAConstructionDedup, Serialization)
+{
+  std::unique_ptr<GBZ> linearized = this->build_gbz(REDUNDANT_GFA, "");
+  std::unique_ptr<GBZ> deduplicated = this->build_gbz(DEDUP_GFA, DEDUP_FASTA);
+
+  // Serializing in older versions linearizes the sequences.
+  for(std::uint32_t version = GBZ::Header::MIN_SERIALIZE_VERSION; version < GBZ::Header::DEDUP_SEQUENCES_VERSION; version++)
+  {
+    std::stringstream ss;
+    deduplicated->simple_sds_serialize_version(ss, version);
+    GBZ copy;
+    copy.simple_sds_load(ss);
+    std::string test_case = "linearized version " + std::to_string(version);
+    compare_gbzs(copy, *linearized, DEFAULT_FLAGS, test_case);
+  }
+
+  // Newer versions should preserve the representation intact.
+  for(std::uint32_t version = GBZ::Header::DEDUP_SEQUENCES_VERSION; version <= GBZ::Header::VERSION; version++)
+  {
+    std::stringstream ss;
+    deduplicated->simple_sds_serialize_version(ss, version);
+    GBZ copy;
+    copy.simple_sds_load(ss);
+    std::string test_case = "deduplicated version " + std::to_string(version);
+    compare_gbzs(copy, *deduplicated, DEFAULT_FLAGS, test_case);
+  }
+}
+
+//------------------------------------------------------------------------------
+
 class GBWTSubgraph : public ::testing::Test
 {
 public:

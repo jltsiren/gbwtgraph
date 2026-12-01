@@ -372,4 +372,68 @@ extract_kmer_path(const GBWTGraph& graph, const std::vector<handle_t>& path, siz
 
 //------------------------------------------------------------------------------
 
+void
+FastaSequences::load_from_file(const std::string& filename)
+{
+  this->names.clear();
+  this->sequences.clear();
+  this->name_to_index.clear();
+
+  std::ifstream in(filename, std::ios_base::binary);
+  if(!in)
+  {
+    throw sdsl::simple_sds::CannotOpenFile(filename, false);
+  }
+
+  std::vector<char> sequence;
+  std::string name;
+  std::string line;
+  while(std::getline(in, line))
+  {
+    if(line.empty()) { continue; }
+    if(line[0] == '>')
+    {
+      if(!name.empty())
+      {
+        this->add_sequence(name, std::move(sequence));
+        sequence.clear();
+      }
+      name = line.substr(1);
+    }
+    else if(name.empty())
+    {
+      std::string msg = "Missing header line in FASTA file " + filename;
+      throw sdsl::simple_sds::InvalidData(msg);
+    }
+    else
+    {
+      sequence.insert(sequence.end(), line.begin(), line.end());
+    }
+  }
+  if(!name.empty())
+  {
+    this->add_sequence(name, std::move(sequence));
+  }
+  in.close();
+}
+
+void
+FastaSequences::add_sequence(const std::string& name, std::vector<char>&& sequence)
+{
+  if(name.empty())
+  {
+    throw sdsl::simple_sds::InvalidData("Sequence name cannot be empty");
+  }
+  if(this->name_to_index.find(name) != this->name_to_index.end())
+  {
+    std::string msg = "Sequence with name " + name + " already exists";
+    throw sdsl::simple_sds::InvalidData(msg);
+  }
+  this->name_to_index[name] = this->names.size();
+  this->names.push_back(name);
+  this->sequences.emplace_back(std::move(sequence));
+}
+
+//------------------------------------------------------------------------------
+
 } // namespace gbwtgraph

@@ -1,14 +1,13 @@
 # GBZ file format
 
-GBZ version 3, GBWTGraph version 4. Updated 2026-08-13.
+GBZ version 4, GBWTGraph version 5. Updated 2026-11-18.
 
-Based on Simple-SDS version 0.4.0, GBWT version 6, and Metadata version 2.
-
-|**GBZ version**|**GBWT version**|**GBWTGraph version**|
-|:-------------:|:--------------:|:-------------------:|
-|3              |6               |4                    |
-|2              |5               |4                    |
-|1              |5               |3                    |
+|**GBZ version**|**Simple-SDS version**|**GBWT version**|**Metadata version**|**GBWTGraph version**|
+|:-------------:|:--------------------:|:--------------:|:------------------:|:-------------------:|
+|4              |0.4.0                 |6               |2                   |5                    |
+|3              |0.4.0                 |6               |2                   |4                    |
+|2              |0.4.0                 |5               |2                   |4                    |
+|1              |0.4.0                 |5               |2                   |3                    |
 
 ## Basics
 
@@ -120,7 +119,13 @@ The **sequences** structure attaches a string label to every original node prese
 
 Serialization format for sequences:
 
-1. `sequences`: Node labels as a compressed string array.
+1. `sequences`: Node labels as a data structure that depends on GBWTGraph version.
+
+|**GBWTGraph version**|**Data structure for sequences**|
+|:-------------------:|:-------------------------------|
+|5                    |Deduplicated string array       |
+|4                    |Compressed string array         |
+|1 to 3               |String array                    |
 
 The label of original node `v` is string `v - floor(offset / 2) - 1` in the string array, where `offset` is the alphabet offset in the GBWT.
 This usually means that the nodes map to consecutive identifiers starting from `0`.
@@ -128,7 +133,40 @@ This usually means that the nodes map to consecutive identifiers starting from `
 **Note:** If a node is not present in the graph, the corresponding string should be empty.
 While this is not a strict requirement, it is a good practice that makes the serialization deterministic.
 
-**Note:** `sequences` was stored as a string array until GBZ version 1 and GBWTGraph version 3.
+**Note:** If the sequences are stored as a deduplicated string array, the reverse complements flag must be set in it.
+
+### Deduplicated string array
+
+A **deduplicated string array** is a version of compressed string array that stores a superstring of the underlying strings.
+
+Serialization format for deduplicated string arrays:
+
+* `total_length`: Total length of the strings in the array.
+* `linearized_length`: Length of the linearized prefix of the data array.
+* `data_array_length`: Length of the data array.
+* `flags`: Binary flags.
+* `offsets`: Starting offset of each string in the data array as an integer vector.
+* `lengths`: Length of each string as an integer vector.
+* `compressed_data`: A byte vector storing zstd-compressed data array (superstring).
+
+Let `data` be the decompressed data array.
+The sequence of bytes from `data[offsets[i]]` (inclusive) to `data[offsets[i] + lengths[i]]` (exclusive) encodes the `i`th string using UTF-8.
+
+The data array is divided into a linearized prefix and a superstring suffix.
+The linearized prefix is the concatenation of a subset of strings, including all empty strings, ordered by their indexes in the array.
+All other strings must be substrings of the superstring suffix.
+
+The following flags are supported:
+
+* `0x0001`: Reverse complements.
+The array contains DNA sequences.
+The reader may want to decompress it into an array that contains an alternating sequence of the original strings and their reverse complements.
+
+Other bits must not be set.
+
+**Note:** The length of `lengths` must be equal to the number of strings, and the length of `offsets` that plus one.
+
+**Note:** The last value in `offsets` must be a sentinel value `data_array_length`.
 
 ### Node-to-segment translation
 
