@@ -126,18 +126,19 @@ void build_kmer_indexes(const GBWTGraph& graph, std::array<KmerIndex<KeyType>, 4
 
   There are two versions of this algorithm:
 
-  * The fast version counts all kmers in a single pass over the graph.
+  * The fast version (default) counts all kmers in a single pass over the
+    graph.
 
   * The space-efficient version does four passes over the graph. In each pass,
     it only considers the kmers with a specific middle base. This version uses
     less memory but is slower.
 
-  The hash table starts with around hash_table_size cells in each pass, or more
-  if the size is very small. If the number of distinct kmers can be estimated in
-  advance, providing a hash table size can save time and memory (see
-  KmerIndex::minimum_size()). The fast version stores all kmers in the hash
-  table, while the space-efficient version only stores the kmers with one middle
-  base at a time.
+  The hash table starts with around hash_table_size cells in each pass, or
+  more if the size is very small. If the number of distinct kmers can be
+  estimated in advance, providing a hash table size can save time and memory
+  (see KmerIndex::minimum_size()). The fast version stores all kmers in the
+  hash table, while the space-efficient version only stores the kmers with
+  one middle base at a time.
 */
 template<class KeyType>
 std::vector<KeyType>

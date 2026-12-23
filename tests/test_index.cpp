@@ -479,31 +479,30 @@ TYPED_TEST(KmerCounting, FrequentKmers)
   extends outside the repeat, it can only have a hit in the copies where the
   random bases match, which means at most around a quarter of the copies.
 */
+
 template<class KeyType>
 class ParallelKmerCounting : public ::testing::Test
 {
 public:
-  const std::string repeat = "GATTACAGGCTTAACCGTATGCAT";
-  const size_t copies = 1500;
-  const size_t k = 15;
+  const std::string REPEAT = "GATTACAGGCTTAACCGTATGCAT";
+  constexpr static size_t COPIES = 1500;
+  constexpr static size_t K = 15;
 
   gbwt::GBWT index;
   NaiveGraph source;
   GBWTGraph graph;
-  int original_threads;
 
   void SetUp() override
   {
-    this->original_threads = omp_get_max_threads();
-
+    std::string bases = "ACGT";
     std::mt19937_64 rng(0xACDCABBA);
     gbwt::vector_type path;
-    for(size_t i = 0; i < 3 * this->copies; i++)
+    for(size_t i = 0; i < 3 * COPIES; i++)
     {
-      std::string sequence = this->repeat;
+      std::string sequence = this->REPEAT;
       if(i % 3 != 0)
       {
-        for(char& c : sequence) { c = "ACGT"[rng() % 4]; }
+        for(char& c : sequence) { c = bases[rng() % bases.length()]; }
       }
       nid_t id = i + 1;
       this->source.create_node(id, sequence);
@@ -512,11 +511,6 @@ public:
     }
     this->index = build_gbwt({ path });
     this->graph = GBWTGraph(this->index, this->source);
-  }
-
-  void TearDown() override
-  {
-    omp_set_num_threads(this->original_threads);
   }
 
   static std::vector<KeyType> frequent_kmers_in_index(const KmerIndex<KeyType>& kmer_index, size_t threshold)
@@ -539,42 +533,56 @@ TYPED_TEST_SUITE(ParallelKmerCounting, KeyTypes);
 
 TYPED_TEST(ParallelKmerCounting, FrequentKmers)
 {
+  size_t k = this->K, copies = this->COPIES;
+
   // Use an index with all hits for all kmers as the ground truth.
   KmerIndex<TypeParam> kmer_index(0);
   std::function<bool(TypeParam)> include = [](TypeParam) -> bool { return true; };
-  build_kmer_index(this->graph, kmer_index, this->k, include);
+  build_kmer_index(this->graph, kmer_index, k, include);
 
   // Only the kmers within the repeat have hits in all copies of the repeat.
-  size_t repeat_kmers = this->repeat.length() + 1 - this->k;
-  ASSERT_EQ(this->frequent_kmers_in_index(kmer_index, this->copies - 1).size(), repeat_kmers) << "Not enough hits for the kmers in the repeat";
-  ASSERT_TRUE(this->frequent_kmers_in_index(kmer_index, this->copies).empty()) << "Too many hits for the kmers in the repeat";
+  size_t repeat_kmers = this->REPEAT.length() + 1 - k;
+  ASSERT_EQ(this->frequent_kmers_in_index(kmer_index, copies - 1).size(), repeat_kmers) << "Not enough hits for the kmers in the repeat";
+  ASSERT_TRUE(this->frequent_kmers_in_index(kmer_index, copies).empty()) << "Too many hits for the kmers in the repeat";
 
-  // (threads, hash table size). The fast version must grow the hash table if it
-  // starts from the initial capacity, but not if it starts from the last size.
+  // (threads, hash table size). The fast version has to grow the hash table
+  // when it starts from the initial capacity, but not when it starts from the
+  // largest size.
   std::vector<std::pair<int, size_t>> parameters
   {
     { 1, KmerIndex<TypeParam>::INITIAL_CAPACITY },
     { 4, KmerIndex<TypeParam>::INITIAL_CAPACITY },
     { 4, 2 * kmer_index.size() }
   };
-  std::vector<size_t> thresholds { 0, 1, this->copies - 1, this->copies };
+  std::vector<size_t> thresholds { 0, 1, copies - 1, copies };
+
+  int old_thread_count = omp_get_max_threads();
   for(size_t threshold : thresholds)
   {
     std::vector<TypeParam> truth = this->frequent_kmers_in_index(kmer_index, threshold);
-    for(auto [threads, hash_table_size] : parameters)
+    for(auto& params : parameters)
     {
+      int threads = params.first;
+      size_t hash_table_size = params.second;
       omp_set_num_threads(threads);
       for(bool space_efficient : { false, true })
       {
-        std::string test_case = "threshold " + std::to_string(threshold) + ", " + std::to_string(threads) +
-          " threads, hash table size " + std::to_string(hash_table_size) + (space_efficient ? ", space-efficient" : ", fast");
-        auto kmers = frequent_kmers<TypeParam>(this->graph, this->k, threshold, space_efficient, hash_table_size);
-        ASSERT_EQ(kmers, truth) << "Invalid frequent kmers with " << test_case;
-        bool has_pointers = std::any_of(kmers.begin(), kmers.end(), [](TypeParam key) { return key.is_pointer(); });
-        ASSERT_FALSE(has_pointers) << "Pointer bits are set in frequent kmers with " << test_case;
+        std::string test_case = " with threshold " + std::to_string(threshold)
+          + ", " + std::to_string(threads) + " threads"
+          + ", hash table size " + std::to_string(hash_table_size)
+          + (space_efficient ? " (space-efficient)" : " (fast)");
+        auto kmers = frequent_kmers<TypeParam>(this->graph, k, threshold, space_efficient, hash_table_size);
+        EXPECT_EQ(kmers, truth) << "Invalid frequent kmers" << test_case;
+        bool has_pointers = false;
+        for(TypeParam key : kmers)
+        {
+          if(key.is_pointer()) { has_pointers = true; }
+        }
+        EXPECT_FALSE(has_pointers) << "Pointer bits are set in frequent kmers" << test_case;
       }
     }
   }
+  omp_set_num_threads(old_thread_count);
 }
 
 //------------------------------------------------------------------------------
