@@ -2,6 +2,7 @@
 #include <gbwtgraph/internal.h>
 #include <gbwt/fast_locate.h>
 #include <iostream>
+#include <memory>
 #include <mutex>
 
 #include <omp.h>
@@ -496,47 +497,229 @@ build_kmer_indexes<Key128>(const GBWTGraph& graph, std::array<KmerIndex<Key128>,
 
 //------------------------------------------------------------------------------
 
+namespace
+{
+
+// A hit for a kmer in the graph. The hits are sorted by the hash of the kmer.
+template<class KeyType>
+struct KmerHit
+{
+  size_t   hash;
+  KeyType  key;
+  Position pos;
+
+  bool operator<(const KmerHit& another) const
+  {
+    if(this->hash != another.hash) { return (this->hash < another.hash); }
+    if(this->key != another.key) { return (this->key < another.key); }
+    return (this->pos < another.pos);
+  }
+
+  bool operator==(const KmerHit& another) const
+  {
+    return (this->key == another.key && this->pos == another.pos);
+  }
+};
+
+/*
+  A kmer index for finding frequent kmers using multiple threads.
+
+  The hash table is divided into 2^n shards. Each shard is a KmerIndex with its
+  own mutex. The n high-order bits of the hash determine the shard, while
+  KmerIndex uses the low-order bits for finding the cell. A thread only locks
+  one shard at a time. Because there are many more shards than threads, the
+  threads rarely have to wait for each other.
+
+  A kmer is frequent if it has more than threshold hits. Once a kmer is known
+  to be frequent, any further hits are ignored in order to save time and space.
+*/
+template<class KeyType>
+class ShardedKmerIndex
+{
+public:
+  typedef KmerIndex<KeyType> index_type;
+  typedef KmerHit<KeyType> hit_type;
+
+  // The number of shards is this many times the number of threads, rounded up
+  // to a power of 2.
+  constexpr static size_t SHARDS_PER_THREAD = 16;
+
+  // Each thread caches on the average this many hits per shard before inserting
+  // them, which keeps the cost of locking the shards low.
+  constexpr static size_t HITS_PER_SHARD = 16;
+
+  // Creates an index with around the given number of cells over all shards, but
+  // at least INITIAL_CAPACITY cells in each shard. The number of shards only
+  // depends on the number of threads, because a hash table that is initially
+  // small may still grow large.
+  ShardedKmerIndex(size_t threads, size_t cell_count, size_t threshold) :
+    threshold(threshold), shard_bits(0)
+  {
+    while((size_t(1) << this->shard_bits) < SHARDS_PER_THREAD * threads) { this->shard_bits++; }
+
+    // The number of cells in a KmerIndex must be a power of 2.
+    size_t shard_cells = index_type::INITIAL_CAPACITY;
+    while(shard_cells < (cell_count >> this->shard_bits)) { shard_cells *= 2; }
+
+    // Initializing a large hash table takes time, so we do it in parallel.
+    this->shards.resize(size_t(1) << this->shard_bits);
+    #pragma omp parallel for schedule(dynamic, 1)
+    for(size_t i = 0; i < this->shards.size(); i++)
+    {
+      this->shards[i] = std::make_unique<Shard>(shard_cells);
+    }
+  }
+
+  // Deleting a large hash table also takes time, so we do it in parallel.
+  ~ShardedKmerIndex()
+  {
+    #pragma omp parallel for schedule(dynamic, 1)
+    for(size_t i = 0; i < this->shards.size(); i++) { this->shards[i].reset(); }
+  }
+
+  ShardedKmerIndex(const ShardedKmerIndex&) = delete;
+  ShardedKmerIndex& operator=(const ShardedKmerIndex&) = delete;
+
+  // Number of hits a thread should cache before inserting them.
+  size_t cache_size() const { return HITS_PER_SHARD * this->shards.size(); }
+
+  // Inserts the cached hits into the index and clears the cache. Multiple
+  // threads can call this at the same time, each with its own cache.
+  void insert(std::vector<hit_type>& hits)
+  {
+    // After sorting, the hits for each shard are consecutive.
+    gbwt::removeDuplicates(hits, false);
+    auto iter = hits.begin();
+    while(iter != hits.end())
+    {
+      size_t shard_id = this->shard_for(iter->hash);
+      Shard& shard = *(this->shards[shard_id]);
+      std::lock_guard<std::mutex> lock(shard.mutex);
+      while(iter != hits.end() && this->shard_for(iter->hash) == shard_id)
+      {
+        if(shard.index.count(iter->key, iter->hash) <= this->threshold)
+        {
+          shard.index.insert(iter->key, KmerEncoding::value_type(iter->pos, nullptr), iter->hash);
+        }
+        ++iter;
+      }
+    }
+    hits.clear();
+  }
+
+  // Appends the frequent kmers to the result in an arbitrary order. This must
+  // not be called while other threads are still inserting hits.
+  void select_frequent(std::vector<KeyType>& result) const
+  {
+    #pragma omp parallel for schedule(dynamic, 1)
+    for(size_t i = 0; i < this->shards.size(); i++)
+    {
+      std::vector<KeyType> found;
+      this->shards[i]->index.for_each_kmer([&](KeyType key, KmerEncoding::multi_value_type values)
+      {
+        if(values.second > this->threshold)
+        {
+          found.push_back(key);
+          found.back().clear_pointer();
+        }
+      });
+      #pragma omp critical (frequent_kmers)
+      {
+        result.insert(result.end(), found.begin(), found.end());
+      }
+    }
+  }
+
+private:
+  struct alignas(CACHE_LINE_SIZE) Shard
+  {
+    std::mutex mutex;
+    index_type index;
+
+    explicit Shard(size_t cell_count) : index(cell_count, 0) {}
+  };
+
+  size_t threshold;
+  size_t shard_bits;
+  std::vector<std::unique_ptr<Shard>> shards;
+
+  size_t shard_for(size_t hash) const { return hash >> (gbwt::WORD_BITS - this->shard_bits); }
+};
+
+// Does a single pass over the graph, only considering the kmers for which
+// include(key) returns true. Appends the frequent kmers to the result in an
+// arbitrary order.
+template<class KeyType>
+void append_frequent_kmers
+(
+  const GBWTGraph& graph, size_t k, size_t threshold, size_t hash_table_size,
+  const std::function<bool(KeyType)>& include, std::vector<KeyType>& result
+)
+{
+  struct alignas(CACHE_LINE_SIZE) Cache
+  {
+    std::vector<KmerHit<KeyType>> data;
+  };
+
+  // Hit caching.
+  int threads = omp_get_max_threads();
+  ShardedKmerIndex<KeyType> index(threads, hash_table_size, threshold);
+  std::vector<Cache> cache(threads);
+
+  // Kmer finding.
+  auto find_kmers = [&](const std::vector<handle_t>& traversal, const std::string& seq)
+  {
+    std::vector<Kmer<KeyType>> kmers = canonical_kmers<KeyType>(seq, k);
+    auto iter = traversal.begin();
+    size_t node_start = 0;
+    auto& current_cache = cache[omp_get_thread_num()].data;
+    for(const Kmer<KeyType>& kmer : kmers)
+    {
+      if(kmer.empty() || !include(kmer.key)) { continue; }
+
+      // Find the node covering kmer starting position.
+      size_t node_length = graph.get_length(*iter);
+      while(node_start + node_length <= kmer.offset)
+      {
+        node_start += node_length;
+        ++iter;
+        node_length = graph.get_length(*iter);
+      }
+      pos_t pos { graph.get_id(*iter), graph.get_is_reverse(*iter), kmer.offset - node_start };
+      if(kmer.is_reverse) { pos = reverse_base_pos(pos, node_length); }
+      current_cache.push_back({ kmer.hash, kmer.key, Position(pos) });
+      if(current_cache.size() >= index.cache_size()) { index.insert(current_cache); }
+    }
+  };
+
+  // Count all kmers. We always start a parallel region, even with a single
+  // thread. If the caller is already in a parallel region, the thread number
+  // would otherwise be from that region and possibly out of bounds.
+  for_each_haplotype_window(graph, k, find_kmers, true);
+  #pragma omp parallel for schedule(dynamic, 1)
+  for(int thread_id = 0; thread_id < threads; thread_id++) { index.insert(cache[thread_id].data); }
+  index.select_frequent(result);
+}
+
+} // anonymous namespace
+
 template<class KeyType>
 std::vector<KeyType>
 frequent_kmers(const GBWTGraph& graph, size_t k, size_t threshold, bool space_efficient, size_t hash_table_size)
 {
-  using index_type = KmerIndex<KeyType>;
-  using multi_value_type = KmerEncoding::multi_value_type;
-
   std::vector<KeyType> result;
-  auto select_frequent = [&](const index_type& index)
-  {
-    index.for_each_kmer([&](KeyType key, multi_value_type values)
-    {
-      if(threshold == 0 || values.second > threshold)
-      {
-        result.push_back(key);
-        result.back().clear_pointer();
-      }
-    });
-  };
-
   if(space_efficient)
   {
     for(char base : { 'A', 'C', 'G', 'T' })
     {
-      index_type index(hash_table_size, 0);
       std::function<bool(KeyType)> include = [&](KeyType key) -> bool { return (key.access(k, k / 2) == base); };
-      build_kmer_index(graph, index, k, include);
-      select_frequent(index);
+      append_frequent_kmers(graph, k, threshold, hash_table_size, include, result);
     }
   }
   else
   {
-    std::array<index_type, 4> indexes
-    {
-      index_type(hash_table_size, 0),
-      index_type(hash_table_size, 0),
-      index_type(hash_table_size, 0),
-      index_type(hash_table_size, 0),
-    };
-    build_kmer_indexes(graph, indexes, k);
-    for(auto& index : indexes) { select_frequent(index); }
+    std::function<bool(KeyType)> include = [](KeyType) -> bool { return true; };
+    append_frequent_kmers(graph, k, threshold, hash_table_size, include, result);
   }
 
   gbwt::parallelQuickSort(result.begin(), result.end());
