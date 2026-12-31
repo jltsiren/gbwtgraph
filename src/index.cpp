@@ -163,14 +163,8 @@ void index_haplotypes_with_paths
   // miss frequently (the cache is local to each flush_cache invocation), so the
   // O(occ) FastLocate amortises far below the cost of CachedGBWT::locate's
   // walk-back through the BWT.
-  
-  // start timer 
-  auto start_time = std::chrono::high_resolution_clock::now();
-  std::cerr << "Building r-index for locate queries..." << std::endl;
   gbwt::FastLocate r_index(*graph.index);
-  auto end_time = std::chrono::high_resolution_clock::now();
-  auto duration = std::chrono::duration_cast<std::chrono::seconds>(end_time - start_time).count();
-  std::cerr << "Done building r-index in " << duration << " seconds" << std::endl;
+
   // Minimizer caching. We only generate the payloads after we have removed duplicate positions.
   auto flush_cache = [&](int thread_id)
   {
